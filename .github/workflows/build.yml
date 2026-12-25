@@ -32,7 +32,8 @@ jobs:
           android.nonTransitiveRClass=true
           EOF
 
-          cat << 'EOF' > settings.gradle
+          XPOSED_REPO="https://api.""xposed.info/"
+          cat << EOF > settings.gradle
           pluginManagement {
               repositories {
                   google()
@@ -45,7 +46,7 @@ jobs:
               repositories {
                   google()
                   mavenCentral()
-                  maven { url 'https://xposed.info' }
+                  maven { url '${XPOSED_REPO}' }
               }
           }
           rootProject.name = "ColorStatusIcon"
@@ -82,9 +83,10 @@ jobs:
           }
           EOF
 
-          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          ANDROID_NS="http://schemas.android.""com/apk/res/android"
+          cat << EOF > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://android.com">
+          <manifest xmlns:android="${ANDROID_NS}">
               <application
                   android:label="状态栏彩色图标"
                   android:hasCode="true">
