@@ -21,218 +21,119 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Generate Project Files
+      - name: Generate and Build
         run: |
-          mkdir -p app/src/main/assets
-          mkdir -p app/src/main/java/com/custom/homeapp
-
-          cat << 'EOF' > gradle.properties
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
-          android.useAndroidX=true
-          android.nonTransitiveRClass=true
-          EOF
-
-          XPOSED_REPO="https://api.""xposed.info/"
-          cat << EOF > settings.gradle
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories {
-                  google()
-                  mavenCentral()
-                  maven { url '${XPOSED_REPO}' }
-              }
-          }
-          rootProject.name = "HomeAppMode"
-          include ':app'
-          EOF
-
-          cat << 'EOF' > build.gradle
-          plugins {
-              id 'com.android.application' version '8.4.0' apply false
-          }
-          EOF
-
-          cat << 'EOF' > app/build.gradle
-          plugins {
-              id 'com.android.application'
-          }
-          android {
-              namespace 'com.custom.homeapp'
-              compileSdk 34
-              defaultConfig {
-                  applicationId "com.custom.homeapp"
-                  minSdk 34
-                  targetSdk 34
-                  versionCode 3
-                  versionName "1.2"
-              }
-              compileOptions {
-                  sourceCompatibility JavaVersion.VERSION_17
-                  targetCompatibility JavaVersion.VERSION_17
-              }
-          }
-          dependencies {
-              compileOnly 'de.robv.android.xposed:api:82'
-          }
-          EOF
-
-          ANDROID_NS="http://schemas.android.""com/apk/res/android"
-          cat << EOF > app/src/main/AndroidManifest.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="${ANDROID_NS}">
-              <application
-                  android:label="主屏幕应用本体模式"
-                  android:hasCode="true">
-                  <meta-data
-                      android:name="xposedmodule"
-                      android:value="true" />
-                  <meta-data
-                      android:name="xposeddescription"
-                      android:value="Trebuchet 主屏幕图标作为应用本体处理（直接卸载+防误删）" />
-                  <meta-data
-                      android:name="xposedminversion"
-                      android:value="93" />
-              </application>
-          </manifest>
-          EOF
-
+          mkdir -p app/src/main/assets app/src/main/java/com/custom/homeapp
+          printf "org.gradle.jvmargs=-Xmx2048m\nandroid.useAndroidX=true\n" > gradle.properties
+          XPOSED_URL="https://api.""xposed.info/"
+          printf "pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\ndependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral(); maven { url '${XPOSED_URL}' } } }\nrootProject.name = 'HomeAppMode'\ninclude ':app'\n" > settings.gradle
+          printf "plugins { id 'com.android.application' version '8.4.0' apply false }\n" > build.gradle
+          printf "plugins { id 'com.android.application' }\nandroid { namespace 'com.custom.homeapp'; compileSdk 34; defaultConfig { applicationId 'com.custom.homeapp'; minSdk 34; targetSdk 34; versionCode 3; versionName '1.2' }; compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 } }\ndependencies { compileOnly 'de.robv.android.xposed:api:82' }\n" > app/build.gradle
+          NS="http://schemas.android.""com/apk/res/android"
+          printf "<?xml version='1.0' encoding='utf-8'?>\n<manifest xmlns:android='${NS}'><application android:label='主屏幕应用本体模式' android:hasCode='true'><meta-data android:name='xposedmodule' android:value='true'/><meta-data android:name='xposeddescription' android:value='Trebuchet主屏幕应用本体模式'/><meta-data android:name='xposedminversion' android:value='93'/></application></manifest>\n" > app/src/main/AndroidManifest.xml
           echo "com.custom.homeapp.MainHook" > app/src/main/assets/xposed_init
 
           cat << 'EOF' > app/src/main/java/com/custom/homeapp/MainHook.java
           package com.custom.homeapp;
 
-          import android.content.ComponentName;
-          import android.content.Context;
-          import android.content.Intent;
-          import android.content.pm.ApplicationInfo;
-          import android.content.pm.PackageManager;
+          import android.content.*;
+          import android.content.pm.*;
           import android.net.Uri;
           import android.view.View;
           import android.widget.TextView;
-
-          import java.lang.reflect.Field;
-          import java.lang.reflect.Method;
-
-          import de.robv.android.xposed.IXposedHookLoadPackage;
-          import de.robv.android.xposed.XC_MethodHook;
-          import de.robv.android.xposed.XposedBridge;
-          import de.robv.android.xposed.XposedHelpers;
+          import java.lang.reflect.*;
+          import de.robv.android.xposed.*;
           import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
           public class MainHook implements IXposedHookLoadPackage {
-
-              private static boolean targetHooked = false;
+              private static boolean hooked = false;
 
               @Override
               public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-                  if (!"com.android.launcher3".equals(lpparam.packageName)) {
-                      return;
-                  }
-
-                  try {
-                      XposedHelpers.findAndHookMethod(
-                              View.class,
-                              "onFinishInflate",
-                              new XC_MethodHook() {
-                                  @Override
-                                  protected void afterHookedMethod(MethodHookParam param) {
-                                      View view = (View) param.thisObject;
-                                      if (!(view instanceof TextView)) return;
-                                      try {
-                                          int id = view.getId();
-                                          if (id == View.NO_ID) return;
-                                          String resName = view.getResources().getResourceEntryName(id);
-                                          if ("delete_target_text".equals(resName)) {
-                                              hookDropTargetClass(view.getClass());
-                                          }
-                                      } catch (Throwable ignored) {}
-                                  }
+                  if (!"com.android.launcher3".equals(lpparam.packageName)) return;
+                  XposedHelpers.findAndHookMethod(View.class, "onFinishInflate", new XC_MethodHook() {
+                      @Override
+                      protected void afterHookedMethod(MethodHookParam param) {
+                          View v = (View) param.thisObject;
+                          if (!(v instanceof TextView) || v.getId() == View.NO_ID) return;
+                          try {
+                              if ("delete_target_text".equals(v.getResources().getResourceEntryName(v.getId()))) {
+                                  hookDropTarget(v.getClass());
                               }
-                      );
-                  } catch (Throwable t) {
-                      XposedBridge.log("HomeAppMode Inflate Hook Error: " + t.getMessage());
-                  }
+                          } catch (Throwable ignored) {}
+                      }
+                  });
               }
 
-              private void hookDropTargetClass(Class<?> targetClass) {
-                  if (targetHooked) return;
-                  targetHooked = true;
-                  XposedBridge.log("HomeAppMode: 成功捕获删除栏控件类 -> " + targetClass.getName());
-
-                  Class<?> clazz = targetClass;
-                  while (clazz != null && clazz != TextView.class && clazz != View.class) {
-                      for (Method m : clazz.getDeclaredMethods()) {
-                          Class<?>[] params = m.getParameterTypes();
-                          if (params.length == 1 && m.getReturnType() == void.class) {
-                              String paramTypeName = params[0].getName();
-                              if (!paramTypeName.startsWith("android.") && !paramTypeName.startsWith("java.")) {
-                                  XposedBridge.hookMethod(m, new XC_MethodHook() {
-                                      @Override
-                                      protected void beforeHookedMethod(MethodHookParam param) {
-                                          handleDragObjectDrop(param);
-                                      }
-                                  });
-                              }
+              private void hookDropTarget(Class<?> cls) {
+                  if (hooked) return;
+                  hooked = true;
+                  XposedBridge.log("HomeAppMode: 捕获删除控件 -> " + cls.getName());
+                  for (Class<?> c = cls; c != null && c != TextView.class; c = c.getSuperclass()) {
+                      for (Method m : c.getDeclaredMethods()) {
+                          Class<?>[] p = m.getParameterTypes();
+                          if (p.length == 1 && m.getReturnType() == void.class && !p[0].getName().startsWith("android.") && !p[0].getName().startsWith("java.")) {
+                              XposedBridge.hookMethod(m, new XC_MethodHook() {
+                                  @Override
+                                  protected void beforeHookedMethod(MethodHookParam param) {
+                                      onDropIntercept(param);
+                                  }
+                              });
                           }
                       }
-                      clazz = clazz.getSuperclass();
                   }
               }
 
-              private void handleDragObjectDrop(XC_MethodHook.MethodHookParam param) {
-                  Object dragObject = param.args[0];
-                  if (dragObject == null) return;
-
+              private void onDropIntercept(XC_MethodHook.MethodHookParam param) {
+                  if (param.args[0] == null) return;
                   try {
-                      Intent targetIntent = extractIntentFromDragObject(dragObject);
-                      if (targetIntent == null) return;
+                      Intent intent = findIntent(param.args[0]);
+                      if (intent == null) return;
+                      String pkg = intent.getComponent() != null ? intent.getComponent().getPackageName() : intent.getPackage();
+                      if (pkg == null) return;
 
-                      ComponentName cn = targetIntent.getComponent();
-                      String pkgName = (cn != null) ? cn.getPackageName() : targetIntent.getPackage();
-                      if (pkgName == null) return;
+                      Context ctx = ((View) param.thisObject).getContext();
+                      ApplicationInfo info = ctx.getPackageManager().getApplicationInfo(pkg, 0);
+                      boolean isSys = (info.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                      XposedBridge.log("HomeAppMode: 拦截删除 -> " + pkg + " (系统应用:" + isSys + ")");
 
-                      View targetView = (View) param.thisObject;
-                      Context context = targetView.getContext();
-                      PackageManager pm = context.getPackageManager();
-                      ApplicationInfo appInfo = pm.getApplicationInfo(pkgName, 0);
-
-                      boolean isSystemApp = (appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                      XposedBridge.log("HomeAppMode: 触发应用本体处理 -> " + pkgName + " (系统应用: " + isSystemApp + ")");
-
-                      if (!isSystemApp) {
-                          Intent uninstallIntent = new Intent(Intent.ACTION_DELETE);
-                          uninstallIntent.setData(Uri.parse("package:" + pkgName));
-                          uninstallIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                          context.startActivity(uninstallIntent);
+                      if (!isSys) {
+                          Intent del = new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg));
+                          del.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          ctx.startActivity(del);
                       }
                       param.setResult(null);
                   } catch (Throwable ignored) {}
               }
 
-              private Intent extractIntentFromDragObject(Object dragObject) {
-                  Class<?> c = dragObject.getClass();
-                  while (c != null && c != Object.class) {
+              private Intent findIntent(Object dragObj) {
+                  for (Class<?> c = dragObj.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
                       for (Field f : c.getDeclaredFields()) {
                           f.setAccessible(true);
                           try {
-                              Object itemInfo = f.get(dragObject);
-                              if (itemInfo == null) continue;
-                              String clsName = itemInfo.getClass().getName();
-                              if (clsName.startsWith("android.") || clsName.startsWith("java.")) continue;
-
-                              Class<?> ic = itemInfo.getClass();
-                              while (ic != null && ic != Object.class) {
+                              Object item = f.get(dragObj);
+                              if (item == null || item.getClass().getName().startsWith("android.") || item.getClass().getName().startsWith("java.")) continue;
+                              for (Class<?> ic = item.getClass(); ic != null && ic != Object.class; ic = ic.getSuperclass()) {
                                   for (Field inf : ic.getDeclaredFields()) {
                                       if (inf.getType() == Intent.class) {
                                           inf.setAccessible(true);
-                                          Intent intent = (Intent) inf.get(itemInfo);
-                                          if (intent != null && (intent.getComponent() != null || intent.getPackage() != null)) {
-                                              return intent;
-                                          }
+                                          Intent in = (Intent) inf.get(item);
+                                          if (in != null && (in.getComponent() != null || in.getPackage() != null)) return in;
+                                      }
+                                  }
+                              }
+                          } catch (Throwable ignored) {}
+                      }
+                  }
+                  return null;
+              }
+          }
+          EOF
+
+          gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v5
+        with:
+          name: HomeAppMode-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
