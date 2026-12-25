@@ -11,13 +11,13 @@ jobs:
 
     steps:
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           java-version: '17'
           distribution: 'temurin'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '8.7'
 
@@ -128,13 +128,14 @@ jobs:
 
           public class MainHook implements IXposedHookLoadPackage {
 
+              private static boolean targetHooked = false;
+
               @Override
               public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
                   if (!"com.android.launcher3".equals(lpparam.packageName)) {
                       return;
                   }
 
-                  // 通过 View 的 XML 布局加载回调动态识别顶部“移除/卸载”按钮控件（无视 R8 类名混淆）
                   try {
                       XposedHelpers.findAndHookMethod(
                               View.class,
@@ -144,13 +145,10 @@ jobs:
                                   protected void afterHookedMethod(MethodHookParam param) {
                                       View view = (View) param.thisObject;
                                       if (!(view instanceof TextView)) return;
-
                                       try {
                                           int id = view.getId();
                                           if (id == View.NO_ID) return;
                                           String resName = view.getResources().getResourceEntryName(id);
-
-                                          // 命中顶部的删除/移除目标栏 (delete_target_text)
                                           if ("delete_target_text".equals(resName)) {
                                               hookDropTargetClass(view.getClass());
                                           }
@@ -163,27 +161,22 @@ jobs:
                   }
               }
 
-              private static boolean targetHooked = false;
-
               private void hookDropTargetClass(Class<?> targetClass) {
                   if (targetHooked) return;
                   targetHooked = true;
+                  XposedBridge.log("HomeAppMode: 成功捕获删除栏控件类 -> " + targetClass.getName());
 
-                  XposedBridge.log("HomeAppMode: 成功动态捕获删除栏控件类 -> " + targetClass.getName());
-
-                  // 遍历该类及其父类的所有单参数 void 方法，捕获拖拽放下回调（onDrop / completeDrop）
                   Class<?> clazz = targetClass;
                   while (clazz != null && clazz != TextView.class && clazz != View.class) {
                       for (Method m : clazz.getDeclaredMethods()) {
                           Class<?>[] params = m.getParameterTypes();
                           if (params.length == 1 && m.getReturnType() == void.class) {
                               String paramTypeName = params[0].getName();
-                              // 排除 Android 原生系统类型，锁定 Launcher 内部的 DragObject 参数
                               if (!paramTypeName.startsWith("android.") && !paramTypeName.startsWith("java.")) {
                                   XposedBridge.hookMethod(m, new XC_MethodHook() {
                                       @Override
                                       protected void beforeHookedMethod(MethodHookParam param) {
-                                          handleDragObjectDrop(param, targetClass);
+                                          handleDragObjectDrop(param);
                                       }
                                   });
                               }
@@ -193,12 +186,11 @@ jobs:
                   }
               }
 
-              private void handleDragObjectDrop(XC_MethodHook.MethodHookParam param, Class<?> targetClass) {
+              private void handleDragObjectDrop(XC_MethodHook.MethodHookParam param) {
                   Object dragObject = param.args[0];
                   if (dragObject == null) return;
 
                   try {
-                      // 反射遍历 DragObject 中的所有字段，自动定位包含 Intent 的 ItemInfo（无视字段名混淆）
                       Intent targetIntent = extractIntentFromDragObject(dragObject);
                       if (targetIntent == null) return;
 
@@ -220,7 +212,6 @@ jobs:
                           uninstallIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                           context.startActivity(uninstallIntent);
                       }
-                      // 阻止 Trebuchet 仅移除桌面图标
                       param.setResult(null);
                   } catch (Throwable ignored) {}
               }
@@ -236,5 +227,12 @@ jobs:
                               String clsName = itemInfo.getClass().getName();
                               if (clsName.startsWith("android.") || clsName.startsWith("java.")) continue;
 
-                              // 在 ItemInfo 及其父类中查找 Intent 类型字段或无参返回 Intent 的方法
                               Class<?> ic = itemInfo.getClass();
+                              while (ic != null && ic != Object.class) {
+                                  for (Field inf : ic.getDeclaredFields()) {
+                                      if (inf.getType() == Intent.class) {
+                                          inf.setAccessible(true);
+                                          Intent intent = (Intent) inf.get(itemInfo);
+                                          if (intent != null && (intent.getComponent() != null || intent.getPackage() != null)) {
+                                              return intent;
+                                          }
