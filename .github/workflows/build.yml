@@ -70,8 +70,8 @@ jobs:
                   applicationId "com.custom.homeapp"
                   minSdk 34
                   targetSdk 34
-                  versionCode 2
-                  versionName "1.1"
+                  versionCode 3
+                  versionName "1.2"
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -115,6 +115,10 @@ jobs:
           import android.content.pm.PackageManager;
           import android.net.Uri;
           import android.view.View;
+          import android.widget.TextView;
+
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
 
           import de.robv.android.xposed.IXposedHookLoadPackage;
           import de.robv.android.xposed.XC_MethodHook;
@@ -130,73 +134,107 @@ jobs:
                       return;
                   }
 
-                  XposedBridge.log("HomeAppMode: 已注入 com.android.launcher3");
-
+                  // 通过 View 的 XML 布局加载回调动态识别顶部“移除/卸载”按钮控件（无视 R8 类名混淆）
                   try {
-                      Class<?> deleteTargetClass = XposedHelpers.findClass(
-                              "com.android.launcher3.DeleteDropTarget",
-                              lpparam.classLoader
-                      );
+                      XposedHelpers.findAndHookMethod(
+                              View.class,
+                              "onFinishInflate",
+                              new XC_MethodHook() {
+                                  @Override
+                                  protected void afterHookedMethod(MethodHookParam param) {
+                                      View view = (View) param.thisObject;
+                                      if (!(view instanceof TextView)) return;
 
-                      XC_MethodHook dropHook = new XC_MethodHook() {
-                          @Override
-                          protected void beforeHookedMethod(MethodHookParam param) {
-                              if (param.args.length == 0 || param.args[0] == null) return;
-                              try {
-                                  Object dragObject = param.args[0];
-                                  Object dragInfo = XposedHelpers.getObjectField(dragObject, "dragInfo");
-                                  if (dragInfo == null) return;
+                                      try {
+                                          int id = view.getId();
+                                          if (id == View.NO_ID) return;
+                                          String resName = view.getResources().getResourceEntryName(id);
 
-                                  Intent intent = null;
-                                  try {
-                                      intent = (Intent) XposedHelpers.callMethod(dragInfo, "getIntent");
-                                  } catch (Throwable ignored) {
-                                      intent = (Intent) XposedHelpers.getObjectField(dragInfo, "intent");
+                                          // 命中顶部的删除/移除目标栏 (delete_target_text)
+                                          if ("delete_target_text".equals(resName)) {
+                                              hookDropTargetClass(view.getClass());
+                                          }
+                                      } catch (Throwable ignored) {}
                                   }
-                                  if (intent == null) return;
-
-                                  ComponentName cn = intent.getComponent();
-                                  String pkgName = (cn != null) ? cn.getPackageName() : intent.getPackage();
-                                  if (pkgName == null) return;
-
-                                  View targetView = (View) param.thisObject;
-                                  Context context = targetView.getContext();
-                                  PackageManager pm = context.getPackageManager();
-                                  ApplicationInfo appInfo = pm.getApplicationInfo(pkgName, 0);
-
-                                  boolean isSystemApp = (appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                                  XposedBridge.log("HomeAppMode: 拦截删除操作 -> " + pkgName + " (系统应用: " + isSystemApp + ")");
-
-                                  if (!isSystemApp) {
-                                      Intent uninstallIntent = new Intent(Intent.ACTION_DELETE);
-                                      uninstallIntent.setData(Uri.parse("package:" + pkgName));
-                                      uninstallIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                                      context.startActivity(uninstallIntent);
-                                  }
-                                  // 阻止删除桌面图标，保持与系统一致（卸载完成后系统会自动清除，取消或系统应用则保留在桌面）
-                                  param.setResult(null);
-                              } catch (Throwable t) {
-                                  XposedBridge.log("HomeAppMode Drop Hook Error: " + t.getMessage());
                               }
-                          }
-                      };
-
-                      // 同时挂载 onDrop 与 completeDrop，确保不同交互路径都能命中
-                      XposedBridge.hookAllMethods(deleteTargetClass, "onDrop", dropHook);
-                      XposedBridge.hookAllMethods(deleteTargetClass, "completeDrop", dropHook);
-
+                      );
                   } catch (Throwable t) {
-                      XposedBridge.log("HomeAppMode Init Error: " + t.getMessage());
+                      XposedBridge.log("HomeAppMode Inflate Hook Error: " + t.getMessage());
                   }
               }
-          }
-          EOF
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+              private static boolean targetHooked = false;
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: HomeAppMode-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+              private void hookDropTargetClass(Class<?> targetClass) {
+                  if (targetHooked) return;
+                  targetHooked = true;
+
+                  XposedBridge.log("HomeAppMode: 成功动态捕获删除栏控件类 -> " + targetClass.getName());
+
+                  // 遍历该类及其父类的所有单参数 void 方法，捕获拖拽放下回调（onDrop / completeDrop）
+                  Class<?> clazz = targetClass;
+                  while (clazz != null && clazz != TextView.class && clazz != View.class) {
+                      for (Method m : clazz.getDeclaredMethods()) {
+                          Class<?>[] params = m.getParameterTypes();
+                          if (params.length == 1 && m.getReturnType() == void.class) {
+                              String paramTypeName = params[0].getName();
+                              // 排除 Android 原生系统类型，锁定 Launcher 内部的 DragObject 参数
+                              if (!paramTypeName.startsWith("android.") && !paramTypeName.startsWith("java.")) {
+                                  XposedBridge.hookMethod(m, new XC_MethodHook() {
+                                      @Override
+                                      protected void beforeHookedMethod(MethodHookParam param) {
+                                          handleDragObjectDrop(param, targetClass);
+                                      }
+                                  });
+                              }
+                          }
+                      }
+                      clazz = clazz.getSuperclass();
+                  }
+              }
+
+              private void handleDragObjectDrop(XC_MethodHook.MethodHookParam param, Class<?> targetClass) {
+                  Object dragObject = param.args[0];
+                  if (dragObject == null) return;
+
+                  try {
+                      // 反射遍历 DragObject 中的所有字段，自动定位包含 Intent 的 ItemInfo（无视字段名混淆）
+                      Intent targetIntent = extractIntentFromDragObject(dragObject);
+                      if (targetIntent == null) return;
+
+                      ComponentName cn = targetIntent.getComponent();
+                      String pkgName = (cn != null) ? cn.getPackageName() : targetIntent.getPackage();
+                      if (pkgName == null) return;
+
+                      View targetView = (View) param.thisObject;
+                      Context context = targetView.getContext();
+                      PackageManager pm = context.getPackageManager();
+                      ApplicationInfo appInfo = pm.getApplicationInfo(pkgName, 0);
+
+                      boolean isSystemApp = (appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                      XposedBridge.log("HomeAppMode: 触发应用本体处理 -> " + pkgName + " (系统应用: " + isSystemApp + ")");
+
+                      if (!isSystemApp) {
+                          Intent uninstallIntent = new Intent(Intent.ACTION_DELETE);
+                          uninstallIntent.setData(Uri.parse("package:" + pkgName));
+                          uninstallIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          context.startActivity(uninstallIntent);
+                      }
+                      // 阻止 Trebuchet 仅移除桌面图标
+                      param.setResult(null);
+                  } catch (Throwable ignored) {}
+              }
+
+              private Intent extractIntentFromDragObject(Object dragObject) {
+                  Class<?> c = dragObject.getClass();
+                  while (c != null && c != Object.class) {
+                      for (Field f : c.getDeclaredFields()) {
+                          f.setAccessible(true);
+                          try {
+                              Object itemInfo = f.get(dragObject);
+                              if (itemInfo == null) continue;
+                              String clsName = itemInfo.getClass().getName();
+                              if (clsName.startsWith("android.") || clsName.startsWith("java.")) continue;
+
+                              // 在 ItemInfo 及其父类中查找 Intent 类型字段或无参返回 Intent 的方法
+                              Class<?> ic = itemInfo.getClass();
