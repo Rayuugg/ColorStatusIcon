@@ -1,4 +1,4 @@
-name: Build Xposed APK
+name: Build HomeAppMode APK
 
 on:
   push:
@@ -24,7 +24,7 @@ jobs:
       - name: Generate Project Files
         run: |
           mkdir -p app/src/main/assets
-          mkdir -p app/src/main/java/com/custom/coloricon
+          mkdir -p app/src/main/java/com/custom/homeapp
 
           cat << 'EOF' > gradle.properties
           org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
@@ -49,7 +49,7 @@ jobs:
                   maven { url '${XPOSED_REPO}' }
               }
           }
-          rootProject.name = "ColorStatusIcon"
+          rootProject.name = "HomeAppMode"
           include ':app'
           EOF
 
@@ -64,10 +64,10 @@ jobs:
               id 'com.android.application'
           }
           android {
-              namespace 'com.custom.coloricon'
+              namespace 'com.custom.homeapp'
               compileSdk 34
               defaultConfig {
-                  applicationId "com.custom.coloricon"
+                  applicationId "com.custom.homeapp"
                   minSdk 34
                   targetSdk 34
                   versionCode 1
@@ -88,14 +88,14 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="${ANDROID_NS}">
               <application
-                  android:label="状态栏彩色图标"
+                  android:label="主屏幕应用本体模式"
                   android:hasCode="true">
                   <meta-data
                       android:name="xposedmodule"
                       android:value="true" />
                   <meta-data
                       android:name="xposeddescription"
-                      android:value="LineageOS 24 状态栏通知显示完整应用彩色图标" />
+                      android:value="将 Trebuchet 主屏幕图标作为应用本体处理（直接卸载+防误删）" />
                   <meta-data
                       android:name="xposedminversion"
                       android:value="93" />
@@ -103,15 +103,18 @@ jobs:
           </manifest>
           EOF
 
-          echo "com.custom.coloricon.MainHook" > app/src/main/assets/xposed_init
+          echo "com.custom.homeapp.MainHook" > app/src/main/assets/xposed_init
 
-          cat << 'EOF' > app/src/main/java/com/custom/coloricon/MainHook.java
-          package com.custom.coloricon;
+          cat << 'EOF' > app/src/main/java/com/custom/homeapp/MainHook.java
+          package com.custom.homeapp;
 
+          import android.content.ComponentName;
           import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ApplicationInfo;
           import android.content.pm.PackageManager;
-          import android.graphics.drawable.Drawable;
-          import android.widget.ImageView;
+          import android.net.Uri;
+          import android.view.View;
 
           import de.robv.android.xposed.IXposedHookLoadPackage;
           import de.robv.android.xposed.XC_MethodHook;
@@ -120,57 +123,76 @@ jobs:
           import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
           public class MainHook implements IXposedHookLoadPackage {
+
               @Override
               public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-                  if (!"com.android.systemui".equals(lpparam.packageName)) {
+                  if (!"com.android.launcher3".equals(lpparam.packageName)) {
                       return;
                   }
+
+                  // 1. 确保从抽屉拖到主屏幕的应用保持标准应用本体类型 (itemType = 0)
                   try {
-                      Class<?> statusBarIconViewClass = XposedHelpers.findClass(
-                              "com.android.systemui.statusbar.StatusBarIconView",
+                      Class<?> workspaceItemClass = XposedHelpers.findClass(
+                              "com.android.launcher3.model.data.WorkspaceItemInfo",
                               lpparam.classLoader
                       );
-                      XposedBridge.hookAllMethods(statusBarIconViewClass, "set", new XC_MethodHook() {
+                      XposedBridge.hookAllConstructors(workspaceItemClass, new XC_MethodHook() {
                           @Override
                           protected void afterHookedMethod(MethodHookParam param) {
-                              if (param.args.length == 0 || param.args[0] == null) return;
-                              Object statusBarIcon = param.args[0];
-                              ImageView iconView = (ImageView) param.thisObject;
                               try {
-                                  String pkgName = (String) XposedHelpers.getObjectField(statusBarIcon, "pkg");
-                                  if (pkgName == null || "com.android.systemui".equals(pkgName) || "android".equals(pkgName)) {
-                                      return;
-                                  }
-                                  Context context = iconView.getContext();
-                                  PackageManager pm = context.getPackageManager();
-                                  Drawable appIcon = pm.getApplicationIcon(pkgName);
-                                  if (appIcon != null) {
-                                      iconView.clearColorFilter();
-                                      iconView.setImageTintList(null);
-                                      iconView.setImageDrawable(appIcon);
+                                  Intent intent = (Intent) XposedHelpers.getObjectField(param.thisObject, "intent");
+                                  if (intent != null && Intent.ACTION_MAIN.equals(intent.getAction())
+                                          && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+                                      XposedHelpers.setIntField(param.thisObject, "itemType", 0);
                                   }
                               } catch (Throwable ignored) {}
                           }
                       });
-                      XposedBridge.hookAllMethods(statusBarIconViewClass, "updateIconColor", new XC_MethodHook() {
+                  } catch (Throwable ignored) {}
+
+                  // 2. 主屏幕拖动应用图标到删除栏时，作为应用本体直接触发卸载（系统应用保留不移除）
+                  try {
+                      Class<?> deleteTargetClass = XposedHelpers.findClass(
+                              "com.android.launcher3.DeleteDropTarget",
+                              lpparam.classLoader
+                      );
+                      XposedBridge.hookAllMethods(deleteTargetClass, "completeDrop", new XC_MethodHook() {
                           @Override
                           protected void beforeHookedMethod(MethodHookParam param) {
+                              if (param.args.length == 0 || param.args[0] == null) return;
                               try {
-                                  Object statusBarIcon = XposedHelpers.getObjectField(param.thisObject, "mIcon");
-                                  if (statusBarIcon != null) {
-                                      String pkgName = (String) XposedHelpers.getObjectField(statusBarIcon, "pkg");
-                                      if (pkgName != null && !"com.android.systemui".equals(pkgName) && !"android".equals(pkgName)) {
-                                          ImageView iconView = (ImageView) param.thisObject;
-                                          iconView.clearColorFilter();
-                                          iconView.setImageTintList(null);
-                                          param.setResult(null);
-                                      }
+                                  Object dragObject = param.args[0];
+                                  Object dragInfo = XposedHelpers.getObjectField(dragObject, "dragInfo");
+                                  if (dragInfo == null) return;
+
+                                  int itemType = XposedHelpers.getIntField(dragInfo, "itemType");
+                                  if (itemType != 0) return;
+
+                                  Intent intent = (Intent) XposedHelpers.callMethod(dragInfo, "getIntent");
+                                  if (intent == null) return;
+
+                                  ComponentName cn = intent.getComponent();
+                                  String pkgName = (cn != null) ? cn.getPackageName() : intent.getPackage();
+                                  if (pkgName == null) return;
+
+                                  View targetView = (View) param.thisObject;
+                                  Context context = targetView.getContext();
+                                  PackageManager pm = context.getPackageManager();
+                                  ApplicationInfo appInfo = pm.getApplicationInfo(pkgName, 0);
+
+                                  boolean isSystemApp = (appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                                  if (!isSystemApp) {
+                                      Intent uninstallIntent = new Intent(Intent.ACTION_DELETE);
+                                      uninstallIntent.setData(Uri.parse("package:" + pkgName));
+                                      uninstallIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                      context.startActivity(uninstallIntent);
                                   }
+                                  param.setResult(null);
                               } catch (Throwable ignored) {}
                           }
                       });
                   } catch (Throwable t) {
-                      XposedBridge.log("ColorStatusIcon Hook Error: " + t.getMessage());
+                      XposedBridge.log("HomeAppMode Error: " + t.getMessage());
                   }
               }
           }
@@ -182,5 +204,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: ColorStatusIcon-APK
+          name: HomeAppMode-APK
           path: app/build/outputs/apk/debug/app-debug.apk
