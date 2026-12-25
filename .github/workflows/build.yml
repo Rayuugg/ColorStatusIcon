@@ -28,7 +28,7 @@ jobs:
           XPOSED_URL="https://api.""xposed.info/"
           printf "pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\ndependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral(); maven { url '${XPOSED_URL}' } } }\nrootProject.name = 'HomeAppMode'\ninclude ':app'\n" > settings.gradle
           printf "plugins { id 'com.android.application' version '8.4.0' apply false }\n" > build.gradle
-          printf "plugins { id 'com.android.application' }\nandroid { namespace 'com.custom.homeapp'; compileSdk 34; defaultConfig { applicationId 'com.custom.homeapp'; minSdk 34; targetSdk 34; versionCode 3; versionName '1.2' }; compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 } }\ndependencies { compileOnly 'de.robv.android.xposed:api:82' }\n" > app/build.gradle
+          printf "plugins { id 'com.android.application' }\nandroid { namespace 'com.custom.homeapp'; compileSdk 34; defaultConfig { applicationId 'com.custom.homeapp'; minSdk 34; targetSdk 34; versionCode 4; versionName '1.3' }; compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 } }\ndependencies { compileOnly 'de.robv.android.xposed:api:82' }\n" > app/build.gradle
           NS="http://schemas.android.""com/apk/res/android"
           printf "<?xml version='1.0' encoding='utf-8'?>\n<manifest xmlns:android='${NS}'><application android:label='主屏幕应用本体模式' android:hasCode='true'><meta-data android:name='xposedmodule' android:value='true'/><meta-data android:name='xposeddescription' android:value='Trebuchet主屏幕应用本体模式'/><meta-data android:name='xposedminversion' android:value='93'/></application></manifest>\n" > app/src/main/AndroidManifest.xml
           echo "com.custom.homeapp.MainHook" > app/src/main/assets/xposed_init
@@ -42,83 +42,122 @@ jobs:
           import android.view.View;
           import android.widget.TextView;
           import java.lang.reflect.*;
+          import java.util.*;
           import de.robv.android.xposed.*;
           import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
           public class MainHook implements IXposedHookLoadPackage {
-              private static boolean hooked = false;
+              private static final Set<String> hookedClasses = new HashSet<>();
 
               @Override
               public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
                   if (!"com.android.launcher3".equals(lpparam.packageName)) return;
-                  XposedHelpers.findAndHookMethod(View.class, "onFinishInflate", new XC_MethodHook() {
+
+                  // 1. 监听所有 TextView 的文本设置，一旦出现“移除/Remove/卸载/Uninstall”，立即锁定该控件类
+                  XposedHelpers.findAndHookMethod(TextView.class, "setText", CharSequence.class, TextView.BufferType.class, new XC_MethodHook() {
                       @Override
                       protected void afterHookedMethod(MethodHookParam param) {
-                          View v = (View) param.thisObject;
-                          if (!(v instanceof TextView) || v.getId() == View.NO_ID) return;
-                          try {
-                              if ("delete_target_text".equals(v.getResources().getResourceEntryName(v.getId()))) {
-                                  hookDropTarget(v.getClass());
+                          if (param.args[0] == null) return;
+                          String text = param.args[0].toString().trim();
+                          if ("移除".equals(text) || "Remove".equalsIgnoreCase(text) || "卸载".equals(text) || "Uninstall".equalsIgnoreCase(text)) {
+                              Class<?> cls = param.thisObject.getClass();
+                              if (!cls.getName().startsWith("android.")) {
+                                  inspectAndHookDropTarget(cls);
                               }
-                          } catch (Throwable ignored) {}
+                          }
                       }
                   });
               }
 
-              private void hookDropTarget(Class<?> cls) {
-                  if (hooked) return;
-                  hooked = true;
-                  XposedBridge.log("HomeAppMode: 捕获删除控件 -> " + cls.getName());
-                  for (Class<?> c = cls; c != null && c != TextView.class; c = c.getSuperclass()) {
+              private void inspectAndHookDropTarget(Class<?> cls) {
+                  if (!hookedClasses.add(cls.getName())) return;
+                  XposedBridge.log("HomeAppMode: 锁定顶部删除控件类 -> " + cls.getName());
+
+                  for (Class<?> c = cls; c != null && c != TextView.class && c != View.class; c = c.getSuperclass()) {
                       for (Method m : c.getDeclaredMethods()) {
                           Class<?>[] p = m.getParameterTypes();
-                          if (p.length == 1 && m.getReturnType() == void.class && !p[0].getName().startsWith("android.") && !p[0].getName().startsWith("java.")) {
-                              XposedBridge.hookMethod(m, new XC_MethodHook() {
-                                  @Override
-                                  protected void beforeHookedMethod(MethodHookParam param) {
-                                      onDropIntercept(param);
+                          // 放宽限制：只要参数中包含非系统对象（即 DragObject），无论几个参数、何种返回值全部挂载检测
+                          if (p.length >= 1 && p.length <= 3) {
+                              boolean hasCustomParam = false;
+                              for (Class<?> pt : p) {
+                                  if (!pt.isPrimitive() && !pt.getName().startsWith("android.") && !pt.getName().startsWith("java.")) {
+                                      hasCustomParam = true;
+                                      break;
                                   }
-                              });
+                              }
+                              if (hasCustomParam) {
+                                  final String sig = c.getSimpleName() + "." + m.getName() + Arrays.toString(p);
+                                  XposedBridge.hookMethod(m, new XC_MethodHook() {
+                                      @Override
+                                      protected void beforeHookedMethod(MethodHookParam param) {
+                                          // 排除拖拽悬停进入/移动事件，仅在真正松手执行删除时触发（通过调用栈判断或直接输出日志）
+                                          tryInterceptDrop(param, sig);
+                                      }
+                                  });
+                              }
                           }
                       }
                   }
               }
 
-              private void onDropIntercept(XC_MethodHook.MethodHookParam param) {
-                  if (param.args[0] == null) return;
-                  try {
-                      Intent intent = findIntent(param.args[0]);
-                      if (intent == null) return;
-                      String pkg = intent.getComponent() != null ? intent.getComponent().getPackageName() : intent.getPackage();
-                      if (pkg == null) return;
-
-                      Context ctx = ((View) param.thisObject).getContext();
-                      ApplicationInfo info = ctx.getPackageManager().getApplicationInfo(pkg, 0);
-                      boolean isSys = (info.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                      XposedBridge.log("HomeAppMode: 拦截删除 -> " + pkg + " (系统应用:" + isSys + ")");
-
-                      if (!isSys) {
-                          Intent del = new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg));
-                          del.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                          ctx.startActivity(del);
+              private void tryInterceptDrop(XC_MethodHook.MethodHookParam param, String sig) {
+                  // 检查当前调用栈，排除 onDragEnter / onDragOver / acceptDrop 等预览方法
+                  for (StackTraceElement ste : Thread.currentThread().getStackTrace()) {
+                      String mn = ste.getMethodName().toLowerCase();
+                      if (mn.contains("enter") || mn.contains("over") || mn.contains("exit") || mn.contains("accept")) {
+                          return;
                       }
-                      param.setResult(null);
-                  } catch (Throwable ignored) {}
+                  }
+
+                  for (Object arg : param.args) {
+                      if (arg == null) continue;
+                      Intent intent = findIntent(arg);
+                      if (intent != null) {
+                          String pkg = intent.getComponent() != null ? intent.getComponent().getPackageName() : intent.getPackage();
+                          if (pkg == null) continue;
+
+                          XposedBridge.log("HomeAppMode: 命中方法 [" + sig + "] -> 包名: " + pkg);
+                          Context ctx = ((View) param.thisObject).getContext();
+                          try {
+                              ApplicationInfo info = ctx.getPackageManager().getApplicationInfo(pkg, 0);
+                              boolean isSys = (info.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                              if (!isSys) {
+                                  Intent del = new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg));
+                                  del.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                  ctx.startActivity(del);
+                              }
+                              if (param.method instanceof Method && ((Method) param.method).getReturnType() == void.class) {
+                                  param.setResult(null);
+                              } else if (param.method instanceof Method && ((Method) param.method).getReturnType() == boolean.class) {
+                                  param.setResult(true);
+                              }
+                          } catch (Throwable ignored) {}
+                          return;
+                      }
+                  }
               }
 
-              private Intent findIntent(Object dragObj) {
-                  for (Class<?> c = dragObj.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+              private Intent findIntent(Object obj) {
+                  if (obj instanceof Intent) return (Intent) obj;
+                  for (Class<?> c = obj.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
                       for (Field f : c.getDeclaredFields()) {
                           f.setAccessible(true);
                           try {
-                              Object item = f.get(dragObj);
-                              if (item == null || item.getClass().getName().startsWith("android.") || item.getClass().getName().startsWith("java.")) continue;
-                              for (Class<?> ic = item.getClass(); ic != null && ic != Object.class; ic = ic.getSuperclass()) {
-                                  for (Field inf : ic.getDeclaredFields()) {
-                                      if (inf.getType() == Intent.class) {
-                                          inf.setAccessible(true);
-                                          Intent in = (Intent) inf.get(item);
-                                          if (in != null && (in.getComponent() != null || in.getPackage() != null)) return in;
+                              Object val = f.get(obj);
+                              if (val == null) continue;
+                              if (val instanceof Intent) {
+                                  Intent in = (Intent) val;
+                                  if (in.getComponent() != null || in.getPackage() != null) return in;
+                              }
+                              String cn = val.getClass().getName();
+                              if (!cn.startsWith("android.") && !cn.startsWith("java.")) {
+                                  for (Class<?> ic = val.getClass(); ic != null && ic != Object.class; ic = ic.getSuperclass()) {
+                                      for (Field inf : ic.getDeclaredFields()) {
+                                          if (inf.getType() == Intent.class) {
+                                              inf.setAccessible(true);
+                                              Intent in = (Intent) inf.get(val);
+                                              if (in != null && (in.getComponent() != null || in.getPackage() != null)) return in;
+                                          }
                                       }
                                   }
                               }
