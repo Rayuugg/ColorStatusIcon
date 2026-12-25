@@ -70,8 +70,8 @@ jobs:
                   applicationId "com.custom.homeapp"
                   minSdk 34
                   targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode 2
+                  versionName "1.1"
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -95,7 +95,7 @@ jobs:
                       android:value="true" />
                   <meta-data
                       android:name="xposeddescription"
-                      android:value="将 Trebuchet 主屏幕图标作为应用本体处理（直接卸载+防误删）" />
+                      android:value="Trebuchet 主屏幕图标作为应用本体处理（直接卸载+防误删）" />
                   <meta-data
                       android:name="xposedminversion"
                       android:value="93" />
@@ -130,33 +130,15 @@ jobs:
                       return;
                   }
 
-                  // 1. 确保从抽屉拖到主屏幕的应用保持标准应用本体类型 (itemType = 0)
-                  try {
-                      Class<?> workspaceItemClass = XposedHelpers.findClass(
-                              "com.android.launcher3.model.data.WorkspaceItemInfo",
-                              lpparam.classLoader
-                      );
-                      XposedBridge.hookAllConstructors(workspaceItemClass, new XC_MethodHook() {
-                          @Override
-                          protected void afterHookedMethod(MethodHookParam param) {
-                              try {
-                                  Intent intent = (Intent) XposedHelpers.getObjectField(param.thisObject, "intent");
-                                  if (intent != null && Intent.ACTION_MAIN.equals(intent.getAction())
-                                          && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
-                                      XposedHelpers.setIntField(param.thisObject, "itemType", 0);
-                                  }
-                              } catch (Throwable ignored) {}
-                          }
-                      });
-                  } catch (Throwable ignored) {}
+                  XposedBridge.log("HomeAppMode: 已注入 com.android.launcher3");
 
-                  // 2. 主屏幕拖动应用图标到删除栏时，作为应用本体直接触发卸载（系统应用保留不移除）
                   try {
                       Class<?> deleteTargetClass = XposedHelpers.findClass(
                               "com.android.launcher3.DeleteDropTarget",
                               lpparam.classLoader
                       );
-                      XposedBridge.hookAllMethods(deleteTargetClass, "completeDrop", new XC_MethodHook() {
+
+                      XC_MethodHook dropHook = new XC_MethodHook() {
                           @Override
                           protected void beforeHookedMethod(MethodHookParam param) {
                               if (param.args.length == 0 || param.args[0] == null) return;
@@ -165,10 +147,12 @@ jobs:
                                   Object dragInfo = XposedHelpers.getObjectField(dragObject, "dragInfo");
                                   if (dragInfo == null) return;
 
-                                  int itemType = XposedHelpers.getIntField(dragInfo, "itemType");
-                                  if (itemType != 0) return;
-
-                                  Intent intent = (Intent) XposedHelpers.callMethod(dragInfo, "getIntent");
+                                  Intent intent = null;
+                                  try {
+                                      intent = (Intent) XposedHelpers.callMethod(dragInfo, "getIntent");
+                                  } catch (Throwable ignored) {
+                                      intent = (Intent) XposedHelpers.getObjectField(dragInfo, "intent");
+                                  }
                                   if (intent == null) return;
 
                                   ComponentName cn = intent.getComponent();
@@ -181,18 +165,28 @@ jobs:
                                   ApplicationInfo appInfo = pm.getApplicationInfo(pkgName, 0);
 
                                   boolean isSystemApp = (appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+                                  XposedBridge.log("HomeAppMode: 拦截删除操作 -> " + pkgName + " (系统应用: " + isSystemApp + ")");
+
                                   if (!isSystemApp) {
                                       Intent uninstallIntent = new Intent(Intent.ACTION_DELETE);
                                       uninstallIntent.setData(Uri.parse("package:" + pkgName));
                                       uninstallIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                                       context.startActivity(uninstallIntent);
                                   }
+                                  // 阻止删除桌面图标，保持与系统一致（卸载完成后系统会自动清除，取消或系统应用则保留在桌面）
                                   param.setResult(null);
-                              } catch (Throwable ignored) {}
+                              } catch (Throwable t) {
+                                  XposedBridge.log("HomeAppMode Drop Hook Error: " + t.getMessage());
+                              }
                           }
-                      });
+                      };
+
+                      // 同时挂载 onDrop 与 completeDrop，确保不同交互路径都能命中
+                      XposedBridge.hookAllMethods(deleteTargetClass, "onDrop", dropHook);
+                      XposedBridge.hookAllMethods(deleteTargetClass, "completeDrop", dropHook);
+
                   } catch (Throwable t) {
-                      XposedBridge.log("HomeAppMode Error: " + t.getMessage());
+                      XposedBridge.log("HomeAppMode Init Error: " + t.getMessage());
                   }
               }
           }
